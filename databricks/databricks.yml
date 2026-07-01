@@ -1,0 +1,144 @@
+# Databricks Asset Bundle (DAB)
+# ------------------------------------------------------------------------------
+# This is the "CI/CD as code" layer. A bundle packages your notebooks + jobs +
+# config and deploys them identically to dev/staging/prod with one command:
+#
+#   databricks bundle validate
+#   databricks bundle deploy -t dev
+#   databricks bundle run house_price_mlops -t dev
+#
+# The whole point: no clicking in the UI to wire up jobs. The pipeline is version
+# controlled, reviewable in a PR, and reproducible across environments.
+# ------------------------------------------------------------------------------
+
+bundle:
+  name: house_price_mlops
+
+# Variables let one definition serve every environment.
+variables:
+  catalog:
+    description: Unity Catalog to use
+    default: ml_dev
+  schema:
+    description: Schema for tables/models
+    default: housing
+  model_name:
+    default: house_price_model
+
+# Per-environment overrides. In real life dev/staging/prod point at different
+# catalogs and workspaces, with prod gated behind approvals.
+targets:
+  dev:
+    mode: development     # prefixes resources with your username, pauses schedules
+    default: true
+    variables:
+      catalog: ml_dev
+
+  prod:
+    mode: production
+    variables:
+      catalog: ml_prod
+    # run_as / permissions would be set here so prod jobs run as a service principal.
+
+resources:
+  jobs:
+    # ----------------------------------------------------------------------
+    # JOB 1: The full training pipeline, run on a schedule or on demand.
+    # Tasks run in a DAG: data -> features -> train -> tune -> promote.
+    # ----------------------------------------------------------------------
+    house_price_mlops:
+      name: "[${bundle.target}] House Price MLOps Pipeline"
+      schedule:
+        quartz_cron_expression: "0 0 6 * * ?"   # daily 6am
+        timezone_id: "America/New_York"
+        pause_status: "PAUSED"                    # unpause in prod
+      job_clusters:
+        - job_cluster_key: mlops_cluster
+          new_cluster:
+            spark_version: "15.4.x-cpu-ml-scala2.12"
+            node_type_id: "i3.xlarge"
+            num_workers: 2
+      tasks:
+        - task_key: generate_data
+          job_cluster_key: mlops_cluster
+          notebook_task:
+            notebook_path: ./01_generate_synthetic_data.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+
+        - task_key: feature_engineering
+          depends_on: [{ task_key: generate_data }]
+          job_cluster_key: mlops_cluster
+          notebook_task:
+            notebook_path: ./02_feature_engineering.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+
+        - task_key: train_and_register
+          depends_on: [{ task_key: feature_engineering }]
+          job_cluster_key: mlops_cluster
+          notebook_task:
+            notebook_path: ./03_train_and_register.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+              model_name: ${var.model_name}
+
+        - task_key: tune
+          depends_on: [{ task_key: feature_engineering }]   # runs in parallel with train
+          job_cluster_key: mlops_cluster
+          notebook_task:
+            notebook_path: ./04_hyperparameter_tuning.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+              model_name: ${var.model_name}
+              max_evals: "24"
+
+        - task_key: evaluate_and_promote
+          depends_on: [{ task_key: train_and_register }, { task_key: tune }]
+          job_cluster_key: mlops_cluster
+          notebook_task:
+            notebook_path: ./05_evaluate_and_promote.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+              model_name: ${var.model_name}
+
+    # ----------------------------------------------------------------------
+    # JOB 2: Monitoring loop. Runs often; retrains ONLY when drift is found
+    # by triggering JOB 1 via the `retrain_needed` task value.
+    # ----------------------------------------------------------------------
+    house_price_monitoring:
+      name: "[${bundle.target}] House Price Monitoring"
+      schedule:
+        quartz_cron_expression: "0 0 */6 * * ?"   # every 6 hours
+        timezone_id: "America/New_York"
+        pause_status: "PAUSED"
+      job_clusters:
+        - job_cluster_key: monitor_cluster
+          new_cluster:
+            spark_version: "15.4.x-cpu-ml-scala2.12"
+            node_type_id: "i3.xlarge"
+            num_workers: 1
+      tasks:
+        - task_key: monitor
+          job_cluster_key: monitor_cluster
+          notebook_task:
+            notebook_path: ./08_monitoring_and_drift.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+              model_name: ${var.model_name}
+
+        - task_key: batch_score
+          depends_on: [{ task_key: monitor }]
+          job_cluster_key: monitor_cluster
+          notebook_task:
+            notebook_path: ./06_batch_inference.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+              model_name: ${var.model_name}
